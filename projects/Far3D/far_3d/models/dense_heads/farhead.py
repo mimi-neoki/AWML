@@ -686,7 +686,11 @@ class FarHead(BaseModule):
             _pred_depth_var = outs_roi['pred_depth_var'].detach() if ('pred_depth_var' in outs_roi) else None
             pred_bbox_list = [it.detach() for it in outs_roi['bbox_list']]     # list, BN*(Mi, 4), sometimes Mi=0
             # depth input: specific bins or depth logits
-            input_depth_logits = self.multi_depth_config.get('topk', -1) != -1 and not flag_use_gt_depth
+            input_depth_logits = (
+                self.add_multi_depth_proposal
+                and self.multi_depth_config.get('topk', -1) != -1
+                and not flag_use_gt_depth
+            )
             depth_input = pred_depth_ if not input_depth_logits else pred_depth.permute(0, 2, 3, 1)
             reference_points2d, context_feat, proposal_mask = self.build_query2d_proposal(
                 pred_bbox_list, depth_input, data, (B, N), padHW,

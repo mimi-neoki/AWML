@@ -504,8 +504,8 @@ class YOLOXHeadCustom(BaseDenseHead, BBoxTestMixin):
         return outs
 
     def _bbox_decode(self, priors, bbox_preds):
-        xys = (bbox_preds[..., :2] * priors[:, 2:]) + priors[:, :2]
-        whs = bbox_preds[..., 2:].exp() * priors[:, 2:]
+        xys = (bbox_preds[..., :2] * priors[..., 2:]) + priors[..., :2]
+        whs = bbox_preds[..., 2:].exp() * priors[..., 2:]
 
         tl_x = (xys[..., 0] - whs[..., 0] / 2)
         tl_y = (xys[..., 1] - whs[..., 1] / 2)
@@ -564,47 +564,60 @@ class YOLOXHeadCustom(BaseDenseHead, BBoxTestMixin):
         bbox_preds = preds_dicts['enc_bbox_preds']
         objectnesses = preds_dicts['objectnesses']
         centers2d_offset = preds_dicts['pred_centers2d_offset']
-        num_imgs = cls_scores[0].shape[0]
+        batch_size = len(gt_bboxes2d_list)
+        if batch_size == 0:
+            raise ValueError('Empty ground-truth batch encountered in YOLOXHeadCustom loss.')
+
         featmap_sizes = [cls_score.shape[2:] for cls_score in cls_scores]
-        mlvl_priors = self.prior_generator.grid_priors(
-            featmap_sizes,
-            dtype=cls_scores[0].dtype,
-            device=cls_scores[0].device,
-            with_stride=True)
-            
-        flatten_cls_preds = [
-            cls_pred.permute(0, 2, 3, 1).reshape(num_imgs, -1,
-                                                 self.cls_out_channels)
-            for cls_pred in cls_scores
-        ]
-        flatten_bbox_preds = [
-            bbox_pred.permute(0, 2, 3, 1).reshape(num_imgs, -1, 4)
-            for bbox_pred in bbox_preds
-        ]
-        flatten_objectness = [
-            objectness.permute(0, 2, 3, 1).reshape(num_imgs, -1)
-            for objectness in objectnesses
-        ]
-        flatten_centers2d_offset = [
-            center2d_offset.permute(0, 2, 3, 1).reshape(num_imgs, -1, 2)
-            for center2d_offset in centers2d_offset
-        ]
+        num_views = cls_scores[0].shape[0] // batch_size
+        if cls_scores[0].shape[0] % batch_size != 0:
+            raise ValueError(
+                f"Mismatch between cls_scores batch ({cls_scores[0].shape[0]}) and gt batch ({batch_size})."
+            )
+
+        flatten_cls_preds = []
+        flatten_bbox_preds = []
+        flatten_objectness = []
+        flatten_centers2d_offset = []
+        flatten_priors_list = []
+
+        for level, (cls_pred, bbox_pred, objectness, center2d_offset, priors_lvl) in enumerate(
+                zip(cls_scores, bbox_preds, objectnesses, centers2d_offset,
+                    self.prior_generator.grid_priors(
+                        featmap_sizes,
+                        dtype=cls_scores[0].dtype,
+                        device=cls_scores[0].device,
+                        with_stride=True))):
+
+            Bv, num_cls, H, W = cls_pred.shape
+            cls_pred = cls_pred.view(batch_size, num_views, num_cls, H, W)
+            cls_pred = cls_pred.permute(0, 1, 3, 4, 2).reshape(batch_size, -1, self.cls_out_channels)
+            flatten_cls_preds.append(cls_pred)
+
+            bbox_pred = bbox_pred.view(batch_size, num_views, 4, H, W)
+            bbox_pred = bbox_pred.permute(0, 1, 3, 4, 2).reshape(batch_size, -1, 4)
+            flatten_bbox_preds.append(bbox_pred)
+
+            objectness = objectness.view(batch_size, num_views, 1, H, W)
+            objectness = objectness.permute(0, 1, 3, 4, 2).reshape(batch_size, -1)
+            flatten_objectness.append(objectness)
+
+            center2d_offset = center2d_offset.view(batch_size, num_views, 2, H, W)
+            center2d_offset = center2d_offset.permute(0, 1, 3, 4, 2).reshape(batch_size, -1, 2)
+            flatten_centers2d_offset.append(center2d_offset)
+
+            priors_lvl = priors_lvl.reshape(-1, priors_lvl.shape[-1])
+            priors_lvl = priors_lvl.unsqueeze(0).unsqueeze(0).expand(batch_size, num_views, -1, -1)
+            priors_lvl = priors_lvl.reshape(batch_size, -1, 4)
+            flatten_priors_list.append(priors_lvl)
 
         flatten_cls_preds = torch.cat(flatten_cls_preds, dim=1)
         flatten_bbox_preds = torch.cat(flatten_bbox_preds, dim=1)
         flatten_objectness = torch.cat(flatten_objectness, dim=1)
         flatten_centers2d_offset = torch.cat(flatten_centers2d_offset, dim=1)
-        flatten_priors = torch.cat(mlvl_priors)
+        flatten_priors = torch.cat(flatten_priors_list, dim=1)
         flatten_bboxes = self._bbox_decode(flatten_priors, flatten_bbox_preds)
         # flatten_centers2d = self._centers2d_decode(flatten_priors, flatten_centers2d_offset)
-
-        def _flatten_nested(sequence):
-            for item in sequence:
-                if isinstance(item, (list, tuple)):
-                    for sub in item:
-                        yield sub
-                else:
-                    yield item
 
         def _ensure_tensor(data, dtype, device):
             if isinstance(data, torch.Tensor):
@@ -613,27 +626,45 @@ class YOLOXHeadCustom(BaseDenseHead, BBoxTestMixin):
                 tensor = torch.from_numpy(data).to(device=device)
             else:
                 tensor = torch.as_tensor(data, device=device)
-            tensor = tensor.to(dtype=dtype if tensor.dtype.is_floating_point else tensor.dtype)
+            if dtype is not None:
+                tensor = tensor.to(dtype=dtype)
             if tensor.ndim == 0:
                 tensor = tensor.unsqueeze(0)
             return tensor
 
-        gt_bboxes = [_ensure_tensor(bboxes2d, torch.float32, flatten_bboxes.device)
-                     for bboxes2d in _flatten_nested(gt_bboxes2d_list)]
-        gt_labels = [_ensure_tensor(labels2d, torch.long, flatten_cls_preds.device)
-                     for labels2d in _flatten_nested(gt_labels2d_list)]
-        centers2d = [_ensure_tensor(center2d, torch.float32, flatten_centers2d_offset.device)
-                     for center2d in _flatten_nested(centers2d)]
-        depths = [_ensure_tensor(depth, torch.float32, flatten_centers2d_offset.device)
-                  for depth in _flatten_nested(depths)]
+        def _merge_sample(sample, dtype, device, empty_shape):
+            if isinstance(sample, (list, tuple)):
+                tensors = [_merge_sample(item, dtype, device, empty_shape)
+                           for item in sample]
+                tensors = [t for t in tensors if t.numel() > 0]
+                if not tensors:
+                    return torch.zeros(empty_shape, dtype=dtype, device=device)
+                return torch.cat(tensors, dim=0)
+            tensor = _ensure_tensor(sample, dtype, device)
+            if tensor.numel() == 0:
+                return torch.zeros(empty_shape, dtype=dtype, device=device)
+            return tensor
+
+        gt_bboxes = [_merge_sample(bboxes2d, torch.float32, flatten_bboxes.device, (0, 4))
+                     for bboxes2d in gt_bboxes2d_list]
+        gt_labels = [_merge_sample(labels2d, torch.long, flatten_cls_preds.device, (0,))
+                     for labels2d in gt_labels2d_list]
+        centers2d = [_merge_sample(center2d, torch.float32, flatten_centers2d_offset.device, (0, 2))
+                     for center2d in centers2d]
+        depths = [_merge_sample(depth, torch.float32, flatten_centers2d_offset.device, (0,))
+                  for depth in depths]
 
         # (pos_masks, cls_targets, obj_targets, bbox_targets, l1_targets,
         (pos_masks, cls_targets, obj_targets, bbox_targets, l1_targets, centers2d_target,
          num_fg_imgs) = multi_apply(
-             self._get_target_single, flatten_cls_preds.detach(),
+             self._get_target_single,
+             flatten_cls_preds.detach(),
              flatten_objectness.detach(),
-             flatten_priors.unsqueeze(0).repeat(num_imgs, 1, 1),
-             flatten_bboxes.detach(), gt_bboxes, gt_labels, centers2d)
+             flatten_priors.detach(),
+             flatten_bboxes.detach(),
+             gt_bboxes,
+             gt_labels,
+             centers2d)
             #  flatten_bboxes.detach(), gt_bboxes, gt_labels)
 
         # The experimental results show that ‘reduce_mean’ can improve
