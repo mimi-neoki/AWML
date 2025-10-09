@@ -598,9 +598,34 @@ class YOLOXHeadCustom(BaseDenseHead, BBoxTestMixin):
         flatten_bboxes = self._bbox_decode(flatten_priors, flatten_bbox_preds)
         # flatten_centers2d = self._centers2d_decode(flatten_priors, flatten_centers2d_offset)
 
-        gt_bboxes = [bboxes2d for i in gt_bboxes2d_list for bboxes2d in i]
-        gt_labels = [labels2d for i in gt_labels2d_list for labels2d in i]
-        centers2d = [center2d for i in centers2d for center2d in i]
+        def _flatten_nested(sequence):
+            for item in sequence:
+                if isinstance(item, (list, tuple)):
+                    for sub in item:
+                        yield sub
+                else:
+                    yield item
+
+        def _ensure_tensor(data, dtype, device):
+            if isinstance(data, torch.Tensor):
+                tensor = data.to(device=device)
+            elif isinstance(data, np.ndarray):
+                tensor = torch.from_numpy(data).to(device=device)
+            else:
+                tensor = torch.as_tensor(data, device=device)
+            tensor = tensor.to(dtype=dtype if tensor.dtype.is_floating_point else tensor.dtype)
+            if tensor.ndim == 0:
+                tensor = tensor.unsqueeze(0)
+            return tensor
+
+        gt_bboxes = [_ensure_tensor(bboxes2d, torch.float32, flatten_bboxes.device)
+                     for bboxes2d in _flatten_nested(gt_bboxes2d_list)]
+        gt_labels = [_ensure_tensor(labels2d, torch.long, flatten_cls_preds.device)
+                     for labels2d in _flatten_nested(gt_labels2d_list)]
+        centers2d = [_ensure_tensor(center2d, torch.float32, flatten_centers2d_offset.device)
+                     for center2d in _flatten_nested(centers2d)]
+        depths = [_ensure_tensor(depth, torch.float32, flatten_centers2d_offset.device)
+                  for depth in _flatten_nested(depths)]
 
         # (pos_masks, cls_targets, obj_targets, bbox_targets, l1_targets,
         (pos_masks, cls_targets, obj_targets, bbox_targets, l1_targets, centers2d_target,
@@ -619,6 +644,12 @@ class YOLOXHeadCustom(BaseDenseHead, BBoxTestMixin):
             device=flatten_cls_preds.device)
         num_total_samples = max(reduce_mean(num_pos), 1.0)
 
+        if not hasattr(self, '_debug_pos_mask_shapes_logged'):
+            print('[YOLOX][debug] pos mask shapes:', [m.shape for m in pos_masks])
+            print('[YOLOX][debug] flatten_cls_preds shape:', flatten_cls_preds.shape)
+            print('[YOLOX][debug] flatten_objectness shape:', flatten_objectness.shape)
+            print('[YOLOX][debug] flatten_bboxes shape:', flatten_bboxes.shape)
+            self._debug_pos_mask_shapes_logged = True
         pos_masks = torch.cat(pos_masks, 0)
         cls_targets = torch.cat(cls_targets, 0)
         obj_targets = torch.cat(obj_targets, 0)

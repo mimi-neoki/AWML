@@ -645,7 +645,7 @@ class FarHead(BaseModule):
                 gt_ins_depth_raw = [img_meta['ins_depthmap'] for img_meta in img_metas]
                 device = pred_depth.device
                 gt_depth_tensors = []
-                for depth in gt_ins_depth_raw:
+                for sample_idx, depth in enumerate(gt_ins_depth_raw):
                     if isinstance(depth, (list, tuple)):
                         stacked = []
                         for d in depth:
@@ -654,8 +654,8 @@ class FarHead(BaseModule):
                         tensor = torch.stack(stacked)
                     else:
                         tensor = depth.to(device) if torch.is_tensor(depth) else torch.as_tensor(depth, device=device)
-                    if tensor.dim() == 5 and tensor.size(0) == 1:
-                        tensor = tensor.squeeze(0)
+                    if tensor.dim() == 5:
+                        tensor = tensor[sample_idx]
                     if tensor.dim() == 4:
                         tensor = tensor.argmax(dim=-1, keepdim=True)
                     elif tensor.dim() == 3:
@@ -688,8 +688,9 @@ class FarHead(BaseModule):
             # depth input: specific bins or depth logits
             input_depth_logits = self.multi_depth_config.get('topk', -1) != -1 and not flag_use_gt_depth
             depth_input = pred_depth_ if not input_depth_logits else pred_depth.permute(0, 2, 3, 1)
-            reference_points2d, context_feat = self.build_query2d_proposal(pred_bbox_list, depth_input, data, (B, N),
-                padHW, pred_depth_var=_pred_depth_var, input_depth_logits=input_depth_logits,
+            reference_points2d, context_feat, proposal_mask = self.build_query2d_proposal(
+                pred_bbox_list, depth_input, data, (B, N), padHW,
+                pred_depth_var=_pred_depth_var, input_depth_logits=input_depth_logits,
                 context2d_feat=context2d_feat, bbox2d_scores=bbox2d_scores)
 
            
@@ -700,6 +701,10 @@ class FarHead(BaseModule):
             if reference_points2d is not None:
                 pro2d_num = reference_points2d.shape[1]
                 query_embeds2d = self.query_embedding(pos2posemb3d(reference_points2d))
+                if proposal_mask is not None:
+                    invalid_mask = ~proposal_mask
+                    query_embeds2d = query_embeds2d.masked_fill(invalid_mask.unsqueeze(-1), 0.)
+                    reference_points2d = reference_points2d.masked_fill(invalid_mask.unsqueeze(-1), 0.)
                 query_pos = torch.cat([query_pos, query_embeds2d], dim=1)     # (B pad_size+num_Q+M C)
                 reference_points = torch.cat([reference_points, reference_points2d], dim=1)     # (B pad_size+num_Q+M 3)
                 if self.training:
@@ -719,6 +724,8 @@ class FarHead(BaseModule):
         tgt = torch.zeros_like(query_pos)
         if 'context_feat' in locals() and context_feat is not None:    # add context to Q_feat
             context_feat = self.context_embed(context_feat)  # newly add
+            if 'proposal_mask' in locals() and proposal_mask is not None:
+                context_feat = context_feat.masked_fill(~proposal_mask.unsqueeze(-1), 0.)
             tgt[:, -pro2d_num:, :] = context_feat
 
         # prepare for the tgt and query_pos using mln.
@@ -794,127 +801,153 @@ class FarHead(BaseModule):
     def build_query2d_proposal(self, pred_bbox_list, pred_depth, data, bn, padHW,
                                valid_pred_depth=None, pred_depth_var=None, input_depth_logits=False,
                                context2d_feat=None, bbox2d_scores=None):
-        '''
-        pred_centers2d: ~~(B*N H*W 2)~~, now is a list, BN*(Mi, 4)
-        pred_depth: (B*N, H, W, 1) if not use topk depth proposals else (BN, H, W, D)
-        pred_depth_var: (B*N, 1, H, W)
-        '''
         B, N = bn
         pad_h, pad_w = padHW
         eps = 1e-5
         depth_downsample = int(pad_h / pred_depth.shape[1])
 
-        # bbox list to (sum(Mi), 2)
-        bbox_nums = [len(bbox) for bbox in pred_bbox_list]  # BN values
-        bboxes = torch.cat(pred_bbox_list, dim=0).float()   # gather boxes together
-        if sum(bbox_nums) == 0:  # no effective 2d proposal
-            return None, None
-        # obtain corresponding depth
+        bbox_nums = [len(bbox) for bbox in pred_bbox_list]
+        total = sum(bbox_nums)
+        if total == 0:
+            return None, None, None
+
+        bboxes = torch.cat(pred_bbox_list, dim=0).float()
         depth_list = []
+        batch_indices = []
         depth_var_list = []
         h_max, w_max = pred_depth.shape[1:3]
         for ith, pred_bbox in enumerate(pred_bbox_list):
-            if bbox_nums[ith] != 0:
-                cur_depthmap = pred_depth[ith]
-                if cur_depthmap.dim() == 2:
-                    cur_depthmap = cur_depthmap.unsqueeze(-1)
-                cur_depthmap = cur_depthmap.flatten(0, 1)     # shape (HW, 1) or (HW, D)
-                cur_center2d = (pred_bbox[:, :2] / depth_downsample).round().long()      # first w then h
-                cur_center2d[cur_center2d < 0] = 0
-                cur_center2d[:, 0][cur_center2d[:, 0] >= w_max] = w_max - 1
-                cur_center2d[:, 1][cur_center2d[:, 1] >= h_max] = h_max - 1
+            num_bbox = bbox_nums[ith]
+            if num_bbox == 0:
+                continue
+            cur_depthmap = pred_depth[ith]
+            if cur_depthmap.dim() == 2:
+                cur_depthmap = cur_depthmap.unsqueeze(-1)
+            cur_depthmap = cur_depthmap.flatten(0, 1)
+            cur_center2d = (pred_bbox[:, :2] / depth_downsample).round().long()
+            cur_center2d[cur_center2d < 0] = 0
+            cur_center2d[:, 0].clamp_(max=w_max - 1)
+            cur_center2d[:, 1].clamp_(max=h_max - 1)
 
-                cur_center2d = cur_center2d.flip(dims=(-1, ))   # to obtain depth, obtain (h, w)
-                cur_center2d_ = cur_center2d[:, 0] * (pad_w/depth_downsample) + cur_center2d[:, 1]
-                if input_depth_logits:
-                    cur_depth = torch.gather(cur_depthmap, 0, cur_center2d_.long().unsqueeze(1)
-                                             .repeat(1, cur_depthmap.shape[1]))  # (Mi, D)
+            cur_center2d = cur_center2d.flip(dims=(-1,))
+            cur_center_flat = cur_center2d[:, 0] * (pad_w / depth_downsample) + cur_center2d[:, 1]
+            index = cur_center_flat.long().unsqueeze(1)
+            if input_depth_logits:
+                cur_depth = torch.gather(cur_depthmap, 0, index.repeat(1, cur_depthmap.shape[1]))
+            else:
+                cur_depth = torch.gather(cur_depthmap, 0, index)
+            depth_list.append(cur_depth)
+            batch_indices.append(torch.full((num_bbox,), ith // N, device=cur_depth.device, dtype=torch.long))
+
+            if pred_depth_var is not None:
+                cur_depth_var_map = pred_depth_var[ith]
+                if cur_depth_var_map.dim() == 2:
+                    cur_depth_var = cur_depth_var_map.flatten()[cur_center_flat.long()]
                 else:
-                    cur_depth = torch.gather(cur_depthmap, 0, cur_center2d_.long().unsqueeze(1))  # (Mi, 1)
-                depth_list.append(cur_depth)
+                    cur_depth_var = torch.gather(cur_depth_var_map.flatten(0, 1), 0, cur_center_flat.long())
+                depth_var_list.append(cur_depth_var)
 
-                if pred_depth_var is not None:
-                    cur_depth_var_map = pred_depth_var[ith]
-                    if cur_depth_var_map.dim() == 2:
-                        cur_depth_var = cur_depth_var_map.flatten()[cur_center2d_.long()]
-                    else:
-                        cur_depth_var = torch.gather(cur_depth_var_map.flatten(0, 1), 0, cur_center2d_.long())    # (Mi)
-                    depth_var_list.append(cur_depth_var)
-        depths = torch.cat(depth_list, dim=0)  # (M, 1) or (M, D)
+        depths = torch.cat(depth_list, dim=0)
+        batch_indices = torch.cat(batch_indices, dim=0)
+
         if self.add_multi_depth_proposal:
             range_min = self.multi_depth_config.get('range_min', -1)
-            if input_depth_logits and self.multi_depth_config.get('topk', -1) != -1:
-                # generate multi proposals by topk depth logits
+            if input_depth_logits and self.multi_depth_config.get('topk', -1) not in (-1, None):
                 topk = self.multi_depth_config.get('topk')
-                range_min_bin = self._convert_bin_depth_to_specific(torch.tensor([range_min]), inverse=True).item()
-                topk_values, topk_indices = torch.topk(depths, topk, dim=1)  # (M, K)
-                valid_indices = topk_indices[:, 0] >= range_min_bin          # (M)
-                bboxes_extra = bboxes.repeat(topk-1, 1)
-                bboxes = torch.cat([bboxes, bboxes_extra[valid_indices.repeat(topk-1)]], dim=0) # (M', 4)
-                depths_extra = topk_indices[:, 1:][valid_indices]   # (M, topk-1)
-                depths_extra = depths_extra.transpose(1, 0).flatten().unsqueeze(-1)     # (M*(topk-1), 1)
-                depths = torch.cat([topk_indices[:, 0:1], depths_extra], dim=0)
+                range_min_bin = self._convert_bin_depth_to_specific(
+                    torch.tensor([range_min], device=depths.device), inverse=True).item()
+                topk_values, topk_indices = torch.topk(depths, topk, dim=1)
+                valid_indices = topk_indices[:, 0] >= range_min_bin
 
-                # expand context2d feat
-                if context2d_feat is not None:
-                    context2d_feat_extra = context2d_feat.repeat(topk-1, 1)
-                    context2d_feat = torch.cat([context2d_feat, context2d_feat_extra[valid_indices.repeat(topk-1)]], dim=0)
+                repeat_factor = topk - 1
+                if repeat_factor > 0:
+                    expanded_mask = valid_indices.unsqueeze(0).repeat(repeat_factor, 1).reshape(-1)
+                    bboxes_extra = bboxes.repeat(repeat_factor, 1)
+                    bboxes = torch.cat([bboxes, bboxes_extra[expanded_mask]], dim=0)
 
-            if bbox2d_scores is not None:   # currently use context_2d by default
-                thr = torch.tensor([0.1]).to(bbox2d_scores.device)   # score threshold
-                log_odds = torch.log(bbox2d_scores / (1 - bbox2d_scores)) - torch.log(thr / (1 - thr))  # (M, 1)
-                if input_depth_logits and self.multi_depth_config.get('topk', -1) != -1:
-                    # softmax depth logits, select topk, and rescale their weight
-                    topk_values = topk_values / topk_values[:, 0:1]   # rescale, (M, topk)
-                    dscores_extra = topk_values[:, 1:][valid_indices].transpose(1, 0).flatten().unsqueeze(-1) # (M*(topk-1), 1)
-                    dscores = torch.cat([topk_values[:, 0:1], dscores_extra], dim=0)    # (M', 1)
-                    log_odds = torch.cat([log_odds, log_odds[valid_indices].repeat(topk-1, 1)], dim=0)
+                    depths_extra = topk_indices[:, 1:][valid_indices]
+                    depths_extra = depths_extra.transpose(1, 0).reshape(-1, 1)
+                    depths = torch.cat([topk_indices[:, 0:1], depths_extra], dim=0)
+
+                    if context2d_feat is not None:
+                        context2d_feat_extra = context2d_feat.repeat(repeat_factor, 1)
+                        context2d_feat = torch.cat([context2d_feat, context2d_feat_extra[expanded_mask]], dim=0)
+
+                    batch_extra = batch_indices.repeat(repeat_factor)
+                    batch_indices = torch.cat([batch_indices, batch_extra[expanded_mask]], dim=0)
+
+                if bbox2d_scores is not None:
+                    thr = torch.tensor([0.1], device=bbox2d_scores.device)
+                    log_odds = torch.log(bbox2d_scores / (1 - bbox2d_scores)) - torch.log(thr / (1 - thr))
+                    topk_values = topk_values / topk_values[:, 0:1]
+                    dscores_extra = topk_values[:, 1:][valid_indices].transpose(1, 0).reshape(-1, 1)
+                    dscores = torch.cat([topk_values[:, 0:1], dscores_extra], dim=0)
+                    log_odds = torch.cat([log_odds, log_odds[valid_indices].repeat(repeat_factor, 1)], dim=0)
                     log_odds = log_odds * dscores
+                    if context2d_feat is not None:
+                        context2d_feat = torch.cat([context2d_feat, log_odds], dim=-1)
+                    else:
+                        context2d_feat = log_odds.repeat(1, self.in_channels)
+            elif bbox2d_scores is not None:
+                thr = torch.tensor([0.1], device=bbox2d_scores.device)
+                log_odds = torch.log(bbox2d_scores / (1 - bbox2d_scores)) - torch.log(thr / (1 - thr))
                 if context2d_feat is not None:
-                    context2d_feat = torch.cat([context2d_feat, log_odds], dim=-1)  # check dim cat
+                    context2d_feat = torch.cat([context2d_feat, log_odds], dim=-1)
+                else:
+                    context2d_feat = log_odds.repeat(1, self.in_channels)
+        else:
+            if bbox2d_scores is not None:
+                thr = torch.tensor([0.1], device=bbox2d_scores.device)
+                log_odds = torch.log(bbox2d_scores / (1 - bbox2d_scores)) - torch.log(thr / (1 - thr))
+                if context2d_feat is not None:
+                    context2d_feat = torch.cat([context2d_feat, log_odds], dim=-1)
                 else:
                     context2d_feat = log_odds.repeat(1, self.in_channels)
 
-        # convert bin to float depth
         depths = self._convert_bin_depth_to_specific(depths)
 
-        # (u,v), d -> (ud,vd,d,1)
-        coords = torch.cat([bboxes[:, :2], depths], dim=1)     # (M, 3), order is (w, h, d)
-        coords = torch.cat((coords, torch.ones_like(coords[..., :1])), -1)      # (M, 4)
+        coords = torch.cat([bboxes[:, :2], depths], dim=1)
+        coords = torch.cat((coords, torch.ones_like(coords[..., :1])), dim=-1)
         coords[..., :2] = coords[..., :2] * torch.maximum(coords[..., 2:3], torch.ones_like(coords[..., 2:3]) * eps)
-        coords = coords.unsqueeze(-1)  # (M, 4, 1)
+        coords = coords.unsqueeze(-1)
 
-        # img2lidar array build
-        img2lidars = data['lidar2img'].inverse()  # (B, N, 4, 4)
-        img2lidars = img2lidars.view(B*N, 1, 4, 4) # (BN, 1, 4, 4)
-        img2lidars_ = torch.cat([img2lidars[kth].repeat(num, 1, 1) for kth, num in enumerate(bbox_nums)], dim=0)    # (M, 4, 4)
-        if self.add_multi_depth_proposal:
-            if input_depth_logits and self.multi_depth_config.get('topk', -1) != -1:
-                img2lidars_extra = img2lidars_.repeat(topk - 1, 1, 1)
-                img2lidars_extra = img2lidars_extra[valid_indices.repeat(topk - 1)]
-                img2lidars_ = torch.cat([img2lidars_, img2lidars_extra], dim=0)
+        img2lidars = data['lidar2img'].inverse().view(B * N, 1, 4, 4)
+        img2lidars_ = torch.cat([
+            img2lidars[kth].repeat(num, 1, 1) for kth, num in enumerate(bbox_nums) if num > 0
+        ], dim=0)
 
-        # matmul and normalize 3d coords
-        coords3d = torch.matmul(img2lidars_, coords).squeeze(-1)[..., :3]    # (M, 3)
+        coords3d = torch.matmul(img2lidars_, coords).squeeze(-1)[..., :3]
         coords3d[..., 0:1] = (coords3d[..., 0:1] - self.pc_range[0]) / (self.pc_range[3] - self.pc_range[0])
         coords3d[..., 1:2] = (coords3d[..., 1:2] - self.pc_range[1]) / (self.pc_range[4] - self.pc_range[1])
         coords3d[..., 2:3] = (coords3d[..., 2:3] - self.pc_range[2]) / (self.pc_range[5] - self.pc_range[2])
-        coords_mask = (coords3d > 1.0) | (coords3d < 0.0)
+
+        valid_mask_flat = ~((coords3d > 1.0) | (coords3d < 0.0)).any(dim=-1)
+
         if B == 1:
-            new_reference_points = coords3d.unsqueeze(0)    # (B, M, 3)
-        else:
-            raise NotImplementedError
+            reference_points2d = coords3d.unsqueeze(0)
+            context = context2d_feat.unsqueeze(0) if context2d_feat is not None else None
+            return reference_points2d, context, valid_mask_flat.unsqueeze(0)
 
-        '''
-        if pred_depth_var is not None:
-            depth_var = torch.cat(depth_var_list, dim=0).unsqueeze(0).unsqueeze(-1)    # (B, M)
-        else:
-            depth_var = None
-        '''
+        device = coords3d.device
+        counts = torch.bincount(batch_indices, minlength=B)
+        max_count = int(counts.max().item()) if counts.numel() > 0 else 0
+        reference_points2d = coords3d.new_zeros((B, max_count, 3))
+        padded_mask = torch.zeros((B, max_count), dtype=torch.bool, device=device)
+        padded_context = None
+        if context2d_feat is not None:
+            padded_context = context2d_feat.new_zeros((B, max_count, context2d_feat.shape[-1]))
 
-        context2d_feat = context2d_feat.unsqueeze(0) if B == 1 and context2d_feat is not None else None
+        for b in range(B):
+            mask = batch_indices == b
+            if not mask.any():
+                continue
+            num = int(mask.sum().item())
+            reference_points2d[b, :num] = coords3d[mask]
+            padded_mask[b, :num] = valid_mask_flat[mask]
+            if padded_context is not None:
+                padded_context[b, :num] = context2d_feat[mask]
 
-        return new_reference_points, context2d_feat
+        return reference_points2d, padded_context, padded_mask
 
 
     def prepare_for_loss(self, mask_dict):
@@ -1119,6 +1152,15 @@ class FarHead(BaseModule):
 
         # classification loss
         cls_scores = cls_scores.reshape(-1, self.cls_out_channels)
+        if cls_scores.size(0) != labels.size(0):
+            details = {
+                'cls_scores': cls_scores.shape,
+                'labels': labels.shape,
+                'label_weights': label_weights.shape,
+                'per_image_label_shapes': [tuple(ls.shape) for ls in labels_list],
+                'per_image_score_shapes': [tuple(score.shape) for score in cls_scores_list],
+            }
+            raise RuntimeError(f"FarHead loss target mismatch: {details}")
         # construct weighted avg_factor to match with the official DETR repo
         cls_avg_factor = num_total_pos * 1.0 + \
             num_total_neg * self.bg_cls_weight
@@ -1127,6 +1169,10 @@ class FarHead(BaseModule):
                 cls_scores.new_tensor([cls_avg_factor]))
 
         cls_avg_factor = max(cls_avg_factor, 1)
+        if not hasattr(self, '_debug_cls_shapes_logged'):
+            print('[FarHead][debug] cls_scores reshape ->', cls_scores.shape,
+                  'labels ->', labels.shape, 'label_weights ->', label_weights.shape)
+            self._debug_cls_shapes_logged = True
         loss_cls = self.loss_cls(
             cls_scores, labels, label_weights, avg_factor=cls_avg_factor)
 

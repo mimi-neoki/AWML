@@ -14,11 +14,13 @@ from __future__ import annotations
 from typing import Dict, List
 from numbers import Number
 
+import numpy as np
 import torch
 from mmengine.runner.amp import autocast
 from mmengine.structures import InstanceData
 from mmdet3d.models.detectors.mvx_two_stage import MVXTwoStageDetector
 from mmdet3d.registry import MODELS
+from mmdet3d.structures.bbox_3d import BaseInstance3DBoxes, get_box_type
 from mmdet3d.structures import Det3DDataSample
 from mmdet3d.structures.ops.transforms import bbox3d2result
 
@@ -62,6 +64,7 @@ class Far3D(MVXTwoStageDetector):
         position_level: List[int] | None = None,
         single_test: bool = False,
         depth_branch: Dict | None = None,
+        disable_2d_loss: bool = False,
         **kwargs,
     ):
         super().__init__(
@@ -98,6 +101,7 @@ class Far3D(MVXTwoStageDetector):
             self.depth_branch = MODELS.build(depth_branch)
         else:
             self.depth_branch = None
+        self.disable_2d_loss = disable_2d_loss
 
     # ------------------------------------------------------------------
     # Utilities
@@ -239,6 +243,31 @@ class Far3D(MVXTwoStageDetector):
         depths,
         **data,
     ):
+        def _flatten_batch(seq):
+            if isinstance(seq, (list, tuple)):
+                seq = list(seq)
+                seen = set()
+                while len(seq) == 1 and isinstance(seq[0], (list, tuple)):
+                    key = id(seq[0])
+                    if key in seen:
+                        break
+                    seen.add(key)
+                    seq = list(seq[0])
+                return seq
+            return seq
+
+        if not hasattr(self, '_debug_input_struct_logged'):
+            def _describe(obj):
+                if isinstance(obj, torch.Tensor):
+                    return f'tensor{tuple(obj.shape)}'
+                if isinstance(obj, BaseInstance3DBoxes):
+                    return f'{obj.__class__.__name__}(len={len(obj)})'
+                if isinstance(obj, (list, tuple)):
+                    return f'{type(obj).__name__}(len={len(obj)}, elems={[ _describe(x) for x in list(obj)[:2]]}...)'
+                return type(obj).__name__
+            print('[Far3D][debug] incoming gt_labels_3d:', _describe(gt_labels_3d))
+            print('[Far3D][debug] incoming gt_bboxes_3d:', _describe(gt_bboxes_3d))
+            self._debug_input_struct_logged = True
         location = self.prepare_location(img_metas, **data)
         outs_roi = self.forward_roi_head(location, **data)
         bbox_dict = self.img_roi_head.get_bboxes(outs_roi, **data)
@@ -252,41 +281,121 @@ class Far3D(MVXTwoStageDetector):
                 value = item
                 while isinstance(value, (list, tuple)) and len(value) == 1:
                     value = value[0]
-                result.append(value)
+                if isinstance(value, (list, tuple)):
+                    result.extend(list(value))
+                else:
+                    result.append(value)
             return result
 
         if isinstance(gt_labels_3d, torch.Tensor):
             gt_labels_clean = [gt_labels_3d.to(cls_device) if cls_device else gt_labels_3d]
         elif isinstance(gt_labels_3d, (list, tuple)):
-            unwrapped_labels = _unwrap_sequence(gt_labels_3d)
+            unwrapped_labels = _unwrap_sequence(_flatten_batch(gt_labels_3d))
             gt_labels_clean = []
             for labels in unwrapped_labels:
-                if isinstance(labels, torch.Tensor):
+                if labels is None:
+                    val = torch.zeros((0,), dtype=torch.long, device=cls_device) if cls_device else torch.zeros((0,), dtype=torch.long)
+                elif isinstance(labels, torch.Tensor):
                     val = labels
+                elif isinstance(labels, (list, tuple)):
+                    if len(labels) == 0:
+                        val = torch.zeros((0,), dtype=torch.long, device=cls_device) if cls_device else torch.zeros((0,), dtype=torch.long)
+                    elif all(isinstance(v, torch.Tensor) for v in labels):
+                        stacked = [v.to(dtype=torch.long, device=cls_device) if cls_device else v.to(dtype=torch.long) for v in labels]
+                        val = torch.cat(stacked, dim=0) if stacked else torch.zeros((0,), dtype=torch.long, device=cls_device)
+                    else:
+                        val_array = np.asarray(labels) if not isinstance(labels, np.ndarray) else labels
+                        if val_array.size == 0:
+                            val = torch.zeros((0,), dtype=torch.long, device=cls_device) if cls_device else torch.zeros((0,), dtype=torch.long)
+                        else:
+                            val = torch.as_tensor(val_array, dtype=torch.long, device=cls_device)
                 else:
-                    val = torch.as_tensor(labels, dtype=torch.long, device=cls_device)
+                    val_array = np.asarray(labels) if not isinstance(labels, np.ndarray) else labels
+                    if val_array.size == 0:
+                        val = torch.zeros((0,), dtype=torch.long, device=cls_device) if cls_device else torch.zeros((0,), dtype=torch.long)
+                    else:
+                        val = torch.as_tensor(val_array, dtype=torch.long, device=cls_device)
                 if cls_device:
                     val = val.to(cls_device)
                 gt_labels_clean.append(val.to(torch.long))
+            if not hasattr(self, '_debug_unwrapped_labels_logged'):
+                print('[Far3D][debug] unwrapped gt_labels_3d lens:', [len(t) for t in gt_labels_clean])
+                self._debug_unwrapped_labels_logged = True
         else:
             raise TypeError(f"Unsupported gt_labels_3d type {type(gt_labels_3d)}")
 
         if isinstance(gt_bboxes_3d, (list, tuple)):
             unwrapped_bboxes_3d = []
-            for boxes in gt_bboxes_3d:
+            for boxes in _flatten_batch(gt_bboxes_3d):
                 value = boxes
                 while isinstance(value, (list, tuple)) and len(value) == 1:
                     value = value[0]
+                if isinstance(value, (list, tuple)) and all(isinstance(v, BaseInstance3DBoxes) for v in value):
+                    if len(value) == 0:
+                        value = None
+                    else:
+                        value = value[0].cat(list(value))
                 unwrapped_bboxes_3d.append(value)
             gt_bboxes_clean = unwrapped_bboxes_3d
         else:
             gt_bboxes_clean = [gt_bboxes_3d]
 
-        gt_bboxes = _unwrap_sequence(gt_bboxes) if gt_bboxes is not None else []
-        gt_labels = _unwrap_sequence(gt_labels) if gt_labels is not None else []
-        centers2d = _unwrap_sequence(centers2d) if centers2d is not None else []
-        depths = _unwrap_sequence(depths) if depths is not None else []
+        if not hasattr(self, "_debug_box_types_logged"):
+            summary = []
+            for b in gt_bboxes_clean:
+                if isinstance(b, tuple):
+                    summary.append(f"tuple(len={len(b)}, elems={[type(x) for x in b]})")
+                else:
+                    summary.append(str(type(b)))
+            print("[Far3D][debug] gt_bboxes_3d sample types:", summary)
+            if gt_bboxes_clean:
+                print("[Far3D][debug] sample[0] repr:", gt_bboxes_clean[0])
+            self._debug_box_types_logged = True
 
+        processed_bboxes = []
+        default_box_cls = get_box_type('LiDAR')[0]
+        box_dim = getattr(self.pts_bbox_head, 'code_size', 7)
+        for idx, boxes in enumerate(gt_bboxes_clean):
+            if isinstance(boxes, BaseInstance3DBoxes):
+                processed_bboxes.append(boxes)
+                continue
+            if boxes is None:
+                meta = img_metas[idx] if idx < len(img_metas) else {}
+                box_type = meta.get('box_type_3d', default_box_cls)
+                if isinstance(box_type, str):
+                    box_cls = get_box_type(box_type)[0]
+                elif isinstance(box_type, type):
+                    box_cls = box_type
+                else:
+                    box_cls = default_box_cls
+                empty = torch.zeros((0, box_dim), device=cls_device or torch.device('cpu'))
+                processed_bboxes.append(box_cls(empty))
+                continue
+            if isinstance(boxes, (list, tuple)) and all(isinstance(v, BaseInstance3DBoxes) for v in boxes):
+                if len(boxes) == 0:
+                    meta = img_metas[idx] if idx < len(img_metas) else {}
+                    box_type = meta.get('box_type_3d', default_box_cls)
+                    box_cls = get_box_type(box_type)[0] if isinstance(box_type, str) else box_type
+                    empty = torch.zeros((0, box_dim), device=cls_device or torch.device('cpu'))
+                    processed_bboxes.append(box_cls(empty))
+                else:
+                    processed_bboxes.append(boxes[0].cat(list(boxes)))
+            else:
+                array = np.asarray(boxes)
+                if array.size == 0:
+                    meta = img_metas[idx] if idx < len(img_metas) else {}
+                    box_type = meta.get('box_type_3d', default_box_cls)
+                    box_cls = get_box_type(box_type)[0] if isinstance(box_type, str) else box_type
+                    empty = torch.zeros((0, box_dim), device=cls_device or torch.device('cpu'))
+                    processed_bboxes.append(box_cls(empty))
+                else:
+                    meta = img_metas[idx] if idx < len(img_metas) else {}
+                    box_type = meta.get('box_type_3d', default_box_cls)
+                    box_cls = get_box_type(box_type)[0] if isinstance(box_type, str) else box_type
+                    tensor = torch.as_tensor(array, device=cls_device)
+                    processed_bboxes.append(box_cls(tensor))
+
+        gt_bboxes_clean = processed_bboxes
 
         def _ensure_tensor_list(seq, dtype, device=None, empty_shape=None):
             def _strip_singleton(value):
@@ -307,6 +416,8 @@ class Far3D(MVXTwoStageDetector):
                     tensor = value.to(dtype=dtype)
                     if device is not None:
                         tensor = tensor.to(device)
+                    if tensor.ndim == 0:
+                        tensor = tensor.unsqueeze(0)
                     return tensor
                 if isinstance(value, (list, tuple)):
                     if len(value) == 0:
@@ -315,26 +426,69 @@ class Far3D(MVXTwoStageDetector):
                         tensor = value[-1].to(dtype=dtype)
                         if device is not None:
                             tensor = tensor.to(device)
+                        if tensor.ndim == 0:
+                            tensor = tensor.unsqueeze(0)
                         return tensor
                     tensor = torch.as_tensor(value, dtype=dtype)
                     if device is not None:
                         tensor = tensor.to(device)
+                    if tensor.ndim == 0:
+                        tensor = tensor.unsqueeze(0)
                     return tensor
                 if value is None:
                     return _empty_tensor()
                 tensor = torch.as_tensor(value, dtype=dtype)
                 if device is not None:
                     tensor = tensor.to(device)
+                if tensor.ndim == 0:
+                    tensor = tensor.unsqueeze(0)
                 return tensor
 
             result = []
             for item in seq:
                 item = _strip_singleton(item)
                 if isinstance(item, (list, tuple)):
-                    result.append([_to_tensor(v) for v in item])
+                    tensors = [_to_tensor(v) for v in item]
+                    if tensors and all(isinstance(t, torch.Tensor) for t in tensors):
+                        if tensors[0].ndim == 0:
+                            stacked = torch.stack(tensors)
+                        else:
+                            stacked = torch.cat(tensors, dim=0)
+                        result.append(stacked)
+                    else:
+                        result.append(tensors)
                 else:
                     result.append(_to_tensor(item))
             return result
+
+        def _prepare_multiview(seq, dtype, device=None, empty_shape=None):
+            seq_flat = _flatten_batch(seq)
+            if seq_flat and isinstance(seq_flat[0], (list, tuple)) and len(seq_flat[0]) > 0:
+                num_samples = len(seq_flat[0])
+                per_sample = []
+                for sample_idx in range(num_samples):
+                    cat_list = []
+                    for cam_tuple in seq_flat:
+                        value = cam_tuple[sample_idx]
+                        tensor_list = _ensure_tensor_list([value], dtype=dtype, device=device, empty_shape=empty_shape)
+                        tensor = tensor_list[0]
+                        if tensor.ndim == 0:
+                            tensor = tensor.unsqueeze(0)
+                        cat_list.append(tensor)
+                    if cat_list:
+                        cat_tensor = torch.cat(cat_list, dim=0)
+                    else:
+                        shape = empty_shape if empty_shape is not None else (0,)
+                        cat_tensor = torch.zeros(shape, dtype=dtype, device=device) if device is not None else torch.zeros(shape, dtype=dtype)
+                    per_sample.append(cat_tensor)
+                return per_sample
+            prepared = _ensure_tensor_list(seq_flat, dtype=dtype, device=device, empty_shape=empty_shape)
+            return prepared if isinstance(prepared, list) else [prepared]
+
+        gt_bboxes = _prepare_multiview(gt_bboxes, torch.float32, device=cls_device, empty_shape=(0, 4)) if gt_bboxes is not None else []
+        gt_labels = _prepare_multiview(gt_labels, torch.long, device=cls_device, empty_shape=(0,)) if gt_labels is not None else []
+        centers2d = _prepare_multiview(centers2d, torch.float32, device=cls_device, empty_shape=(0, 2)) if centers2d is not None else []
+        depths = _prepare_multiview(depths, torch.float32, device=cls_device, empty_shape=(0,)) if depths is not None else []
 
         label_device = cls_device or (gt_labels[0].device if gt_labels and isinstance(gt_labels[0], torch.Tensor) else None)
         gt_labels = _ensure_tensor_list(gt_labels, torch.long, label_device, empty_shape=(0,)) if gt_labels else []
@@ -343,9 +497,16 @@ class Far3D(MVXTwoStageDetector):
         centers2d = _ensure_tensor_list(centers2d, torch.float32, center_device, empty_shape=(0, 2)) if centers2d else []
         depths = _ensure_tensor_list(depths, torch.float32, center_device, empty_shape=(0,)) if depths else []
 
+        if not hasattr(self, "_debug_label_shapes_logged"):
+            print("[Far3D][debug] labels lens:", [len(t) if hasattr(t, '__len__') else 'N/A' for t in gt_labels_clean])
+            print("[Far3D][debug] bboxes lens:", [0 if (not isinstance(b, BaseInstance3DBoxes)) else len(b) for b in gt_bboxes_clean])
+            self._debug_label_shapes_logged = True
         loss_inputs = [gt_bboxes_clean, gt_labels_clean, outs]
         losses = self.pts_bbox_head.loss(*loss_inputs)
-        if self.with_img_roi_head:
+        if self.with_img_roi_head and not self.disable_2d_loss:
+            if not hasattr(self, '_debug_2d_targets_logged'):
+                print('[Far3D][debug] 2D labels lens:', [getattr(t, 'shape', None) for t in gt_labels])
+                self._debug_2d_targets_logged = True
             loss2d_inputs = [gt_bboxes, gt_labels, centers2d, depths, outs_roi, img_metas]
             losses2d = self.img_roi_head.loss(*loss2d_inputs)
             losses.update(losses2d)
